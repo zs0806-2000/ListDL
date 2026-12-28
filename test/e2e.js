@@ -45,14 +45,15 @@ function prepareExtension() {
     'about:blank',
   ], { stdio: 'ignore' });
   await sleep(2500);
-  const browser = await chromium.connectOverCDP('http://127.0.0.1:9333');
-  const ctx = browser.contexts()[0];
-  // Hand download handling back to Chrome (and so to the extension).
-  const cdp = await browser.newBrowserCDPSession();
-  await cdp.send('Browser.setDownloadBehavior', { behavior: 'default' });
+  let browser = null;
   let failures = 0;
   const check = (cond, msg) => { console.log(`${cond ? 'PASS' : 'FAIL'} ${msg}`); if (!cond) failures++; };
   try {
+    browser = await chromium.connectOverCDP('http://127.0.0.1:9333');
+    const ctx = browser.contexts()[0];
+    // Hand download handling back to Chrome (and so to the extension).
+    const cdp = await browser.newBrowserCDPSession();
+    await cdp.send('Browser.setDownloadBehavior', { behavior: 'default' });
     // Find ListDL's own background worker (Chrome runs built-in ones too).
     let extId = null;
     for (let tries = 0; !extId && tries < 20; tries++) {
@@ -88,22 +89,31 @@ function prepareExtension() {
     await sleep(1500);
     check(fakeClick && ctx.pages().filter((p) => p.url().includes('manager.html')).length === 0, 'a click faked by page script starts nothing');
     await list.mouse.click(box.x, box.y);
+    const errs = [];
     let mgr = null;
     for (let tries = 0; !mgr && tries < 30; tries++) {
       mgr = ctx.pages().find((p) => p.url().includes('manager.html'));
       if (!mgr) await sleep(500);
     }
     if (!mgr) throw new Error('the manager did not open');
+    mgr.on('pageerror', (e) => errs.push(String(e)));
+    mgr.on('console', (m) => m.type() === 'error' && errs.push(m.text()));
     check(true, 'clicking the in-page button opens the manager');
 
-    // First run: the terms notice appears once and must be accepted.
-    await mgr.waitForSelector('#terms:not([hidden])', { timeout: 120000 });
+    await mgr.waitForFunction(() => /Found|No document|failed|not a scribd/.test(document.getElementById('status').textContent), null, { timeout: 120000 })
+      .catch(async (e) => { console.log('errors:', errs); console.log('status:', await mgr.evaluate(() => document.getElementById('status').textContent), mgr.url()); throw e; });
+    await sleep(1000);
+    const autoStarted = await mgr.evaluate(() => document.getElementById('pause').disabled === false);
+    check(!autoStarted, 'nothing downloads until Start is pressed in the manager');
     const job = await mgr.evaluate(async () => (await chrome.storage.local.get('job')).job);
     check(job.items.length === 12, `scan found ${job.items.length}/12 documents (load-more + scrolling)`);
     check(job.listTitle === 'My Test List', `list title "${job.listTitle}"`);
     check(job.items[0].title === 'Mock Document 1001', `kept the descriptive title "${job.items[0].title}"`);
     check(job.skippedNonDocuments.length === 1, 'book link reported as skipped');
     const started = Date.now();
+    await mgr.click('#start');
+    // First run: the terms notice appears once and must be accepted.
+    await mgr.waitForSelector('#terms:not([hidden])', { timeout: 10000 });
     await mgr.click('#terms-accept');
     check(true, 'terms notice shown before the first run');
     await mgr.waitForFunction(() => /Finished|Paused/.test(document.getElementById('status').textContent), null, { timeout: 300000 });
@@ -153,7 +163,7 @@ function prepareExtension() {
     }).then(() => true, () => false);
     check(label, 'in-page button shown again on the list page');
   } finally {
-    await browser.close().catch(() => {});
+    await browser?.close().catch(() => {});
     chrome.kill();
     server.kill();
     await sleep(500);

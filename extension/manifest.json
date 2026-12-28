@@ -25,6 +25,7 @@
   "content_scripts": [
     {
       "matches": ["https://*.scribd.com/*"],
+      "exclude_matches": ["https://support.scribd.com/*"],
       "js": ["content.js"],
       "run_at": "document_idle"
     }

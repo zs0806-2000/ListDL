@@ -34,7 +34,9 @@ Without these two settings, Chrome stops to ask a question for every file.
 2. Go to `chrome://settings/content/automaticDownloads`. Under **Allowed to automatically
    download multiple files**, click **Add** and enter `[*.]scribd.com`.
 
-Both settings stay on after a run. Turn them back if you prefer Chrome to ask.
+Both settings stay on after a run. The trade-off: every download is saved without asking
+you, and any `scribd.com` page can start several downloads at once without asking. If you
+prefer Chrome to ask, undo both settings after a run.
 
 ## Download a list
 
@@ -46,15 +48,18 @@ Both settings stay on after a run. Turn them back if you prefer Chrome to ask.
    - Click **×** to hide the button on that page.
 4. A ListDL manager tab opens. It scrolls the list (and clicks “Load more”) until every
    item has loaded. Large lists can take a minute; leave the list tab open meanwhile.
-5. The first time only, ListDL shows a notice about Scribd's terms. Read it and click
+5. Check the list of found documents, then click **Start downloading** in the manager.
+   (Downloads only start from this button, which a web page can't press for you.)
+6. The first time only, ListDL shows a notice about Scribd's terms. Read it and click
    **I understand — continue**.
-6. Downloads start on their own. Keep the manager tab open; you can use other tabs.
+7. Keep the manager tab open while it runs; you can use other tabs. Only one manager tab
+   runs at a time.
    - For each document, ListDL opens the page in a background tab, clicks **Download**,
      picks **PDF** in the dialog if one appears, waits for the file to start, then closes the tab.
    - Pages load in parallel, but the Download clicks happen one at a time, at least a few
      seconds apart. That's how ListDL knows which file belongs to which document.
    - The toolbar icon shows how many are left. A notification appears when the run ends.
-7. Files are saved to `Downloads/ListDL/<list name>/<document title>.pdf`.
+8. Files are saved to `Downloads/ListDL/<list name>/<document title>.pdf`.
 
 ### Settings
 
@@ -157,9 +162,12 @@ Chrome runs whatever code is in that folder.
 4. **Check `chrome://extensions` now and then** for any unpacked extension you didn't add.
 5. **Optional:** use a separate Chrome profile just for Scribd and ListDL.
 
-Turning Developer mode off may disable unpacked extensions in recent Chrome versions. This is
-reported in a Chromium extensions announcement, but it could not be confirmed from Google's
-documentation for this README, so expect ListDL to need Developer mode on while you use it.
+Since Chrome 133, turning Developer mode off disables unpacked extensions, so ListDL needs
+Developer mode on while you use it
+([Chromium extensions announcement](https://groups.google.com/a/chromium.org/g/chromium-extensions/c/cTdMVtxxooY)).
+
+The in-page button is visible to Scribd's own page scripts, so Scribd can tell that ListDL
+is installed. Click **×** to hide it on a page, or use the toolbar icon instead.
 
 
 ## Tests

@@ -216,14 +216,14 @@ async function runInTab(tabId, func, arg) {
 function sanitize(name, fallback) {
   const clean = (name || '')
     // Invisible and direction-changing characters could disguise a file's real extension.
-    .replace(/\p{Cf}/gu, '')
+    .replace(/[\p{Cf}\u034f\u115f\u1160\u2800\u3164\uffa0]/gu, '')
     .replace(/[\\/:*?"<>|\u0000-\u001f\u007f]/g, ' ')
     .replace(/\s+/g, ' ')
     .replace(/^[.\s]+|[.\s]+$/g, '')
     .slice(0, 120)
     .trim();
   // Windows reserves these names whatever the extension.
-  if (/^(con|prn|aux|nul|com\d|lpt\d)$/i.test(clean)) return `${clean}_`;
+  if (/^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(clean)) return `_${clean}`;
   return clean || fallback;
 }
 
@@ -245,13 +245,16 @@ function waitForDownload(timeoutMs) {
 
 // File types a Scribd document can come as. Anything else is saved as .bin so
 // it can't be opened by accident as a program.
-const SAFE_EXTENSIONS = new Set(['.pdf', '.txt', '.doc', '.docx', '.ppt', '.pptx', '.epub', '.rtf', '.odt', '.odp']);
+const SAFE_EXTENSIONS = new Set([
+  '.pdf', '.txt', '.doc', '.docx', '.ppt', '.pptx', '.pps', '.ppsx', '.epub', '.rtf',
+  '.odt', '.odp', '.ods', '.odg', '.xls', '.xlsx', '.csv',
+]);
 
 function fromScribd(url) {
   try {
     const u = new URL(url);
-    // scribd.com and Scribd's own content hosts (e.g. scribdassets.com).
-    return u.protocol === 'https:' && /(^|\.)scribd[a-z]*\.com$/.test(u.hostname);
+    // scribd.com and Scribd's file host scribdassets.com, exactly; look-alike domains don't match.
+    return u.protocol === 'https:' && /(^|\.)(scribd\.com|scribdassets\.com)$/.test(u.hostname);
   } catch {
     return false;
   }
@@ -291,7 +294,7 @@ chrome.downloads.onDeterminingFilename.addListener((dl, suggest) => {
     suggest();
     return;
   }
-  const found = (dl.filename.match(/\.[a-z0-9]{2,5}$/i) || ['.pdf'])[0].toLowerCase();
+  const found = (dl.filename.match(/\.[a-z0-9]{2,5}$/i) || ['.bin'])[0].toLowerCase();
   const ext = SAFE_EXTENSIONS.has(found) ? found : '.bin';
   const folder = sanitize(job.listTitle, 'Scribd list');
   const file = sanitize(item.title, `scribd-${item.id}`);
@@ -461,8 +464,23 @@ async function notify(message) {
   }
 }
 
+// Two manager tabs running at once could claim each other's downloads.
+async function otherManagerOpen() {
+  if (!chrome.runtime.getContexts) return false;
+  const me = await chrome.tabs.getCurrent();
+  const tabs = await chrome.runtime.getContexts({
+    contextTypes: ['TAB'],
+    documentUrls: [chrome.runtime.getURL('manager.html')],
+  });
+  return tabs.some((c) => c.tabId !== me?.id);
+}
+
 async function run(statuses) {
   if (!job || running) return;
+  if (await otherManagerOpen()) {
+    setStatus('Another ListDL manager tab is open. Close it first, so the two runs don’t mix up their files.');
+    return;
+  }
   if (!(await termsAccepted()) && !(await askTerms())) return;
   await saveSettings();
   const settings = readSettings();
@@ -593,7 +611,10 @@ $('clear').addEventListener('click', async () => {
 for (const id of ['parallel', 'delay']) $(id).addEventListener('change', saveSettings);
 
 window.addEventListener('beforeunload', (e) => {
-  if (running) e.preventDefault();
+  if (running) {
+    e.preventDefault();
+    e.returnValue = true;
+  }
 });
 
 (async () => {
@@ -621,14 +642,17 @@ window.addEventListener('beforeunload', (e) => {
 
   const params = new URLSearchParams(location.search);
   const scanTab = Number(params.get('scanTab'));
-  const autostart = params.get('autostart') === '1';
   if (scanTab) {
     history.replaceState(null, '', location.pathname); // don't rescan on reload
     const hasWork = await scan(scanTab);
     // Bring the manager forward once the list has been read.
     const me = await chrome.tabs.getCurrent();
     if (me) await chrome.tabs.update(me.id, { active: true }).catch(() => {});
-    // The user's click on "Download this list" is what starts the run.
-    if (autostart && hasWork) run(['pending']);
+    // The run starts from this page's own Start button, which a web page
+    // can't click or cover.
+    if (hasWork) {
+      setStatus(`${$('status').textContent} Press “Start downloading” to begin.`);
+      $('start').focus();
+    }
   }
 })();
