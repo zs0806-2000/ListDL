@@ -34,6 +34,9 @@ function listPage() {
 }
 
 function docPage(id) {
+  // Pages that block downloading: signed out, and a "verify you're human" check.
+  if (id === '2001') return page(`<h1>Doc ${id}</h1><a href="/login">Log in</a>`);
+  if (id === '2002') return page(`<h1>Doc ${id}</h1><p>Please verify you are human to continue.</p>`);
   if (NO_DOWNLOAD.has(id)) return page(`<h1>Doc ${id}</h1><a href="/app">Download the app</a>`);
   if (DIRECT.has(id)) return page(`<h1>Doc ${id}</h1><a href="/file/${id}.pdf"><span>Download</span></a>`);
   return page(`

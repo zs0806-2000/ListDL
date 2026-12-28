@@ -11,14 +11,20 @@ const PAGE_LOAD_TIMEOUT_MS = 45000;
 const DIRECT_WAIT_MS = 1500; // a Download button that starts the file directly does so quickly
 const DIALOG_FIND_MS = 6000; // how long to look for the PDF / confirm dialog after the first click
 const DIALOG_WAIT_MS = 30000; // how long to wait for the file after choosing PDF / confirming
+const MAX_PARALLEL = 5; // hard cap, whatever the settings say
+const MIN_GAP_S = 2; // hard floor between Download clicks
+const RETRY_WAITS_MS = [30000, 120000]; // automatic retries of failed items
+const DEFAULT_SETTINGS = { parallel: 2, gap: 3 };
 
 let job = null; // { listTitle, pageUrl, items: [...], skippedNonDocuments: [...] }
 let running = false;
+let pauseReason = '';
 // Several documents load in parallel, but only one at a time may be between
 // "click Download" and "download started": that is how each new download is
 // matched to its document. `current` is the document holding that slot.
 let current = null; // { item, downloadId, resolve }
 let clickLock = Promise.resolve();
+let lastClickAt = 0;
 const downloadToItem = new Map(); // downloadId -> item id
 
 // ---------- storage ----------
@@ -42,10 +48,69 @@ async function markDoneId(id) {
   await chrome.storage.local.set({ doneIds: [...ids] });
 }
 
+function readSettings() {
+  return {
+    parallel: Math.min(MAX_PARALLEL, Math.max(1, Math.round(Number($('parallel').value) || DEFAULT_SETTINGS.parallel))),
+    gap: Math.max(MIN_GAP_S, Number($('delay').value) || DEFAULT_SETTINGS.gap),
+  };
+}
+
+async function loadSettings() {
+  const { settings = {} } = await chrome.storage.local.get('settings');
+  const s = { ...DEFAULT_SETTINGS, ...settings };
+  $('parallel').value = String(s.parallel);
+  $('delay').value = String(s.gap);
+}
+
+async function saveSettings() {
+  await chrome.storage.local.set({ settings: readSettings() });
+}
+
+// ---------- terms notice ----------
+
+async function termsAccepted() {
+  const { ackTerms = false } = await chrome.storage.local.get('ackTerms');
+  return ackTerms === true;
+}
+
+// Shows the one-time notice; resolves true once the user accepts.
+function askTerms() {
+  const box = $('terms');
+  box.hidden = false;
+  box.scrollIntoView({ block: 'center' });
+  return new Promise((resolve) => {
+    $('terms-accept').addEventListener(
+      'click',
+      async () => {
+        await chrome.storage.local.set({ ackTerms: true });
+        box.hidden = true;
+        resolve(true);
+      },
+      { once: true }
+    );
+  });
+}
+
 // ---------- rendering ----------
+
+const STATUS_LABELS = {
+  pending: 'Waiting',
+  working: 'Working',
+  saving: 'Saving',
+  done: 'Saved',
+  'no-download': 'Not downloadable',
+  failed: 'Needs attention',
+};
 
 function setStatus(text) {
   $('status').textContent = text;
+}
+
+async function updateBadge() {
+  if (!chrome.action) return;
+  const left = job && running ? job.items.filter((i) => ['pending', 'working', 'failed'].includes(i.status)).length : 0;
+  await chrome.action.setBadgeBackgroundColor({ color: '#2563eb' }).catch(() => {});
+  await chrome.action.setBadgeText({ text: left ? String(left) : '' }).catch(() => {});
 }
 
 function render() {
@@ -53,9 +118,11 @@ function render() {
   rows.replaceChildren();
   if (!job) {
     $('title').textContent = 'ListDL';
-    $('source').textContent = 'No list scanned yet. Open a Scribd list, click the ListDL icon, then “Scan this list”.';
+    $('source').textContent = 'No list yet. Open a Scribd list and click “Download this list with ListDL”.';
     $('summary').textContent = '';
+    $('progress').hidden = true;
     $('skipped-wrap').hidden = true;
+    updateBadge();
     return;
   }
   $('title').textContent = job.listTitle;
@@ -71,11 +138,11 @@ function render() {
     const a = document.createElement('a');
     a.href = item.url;
     a.target = '_blank';
-    a.rel = 'noopener';
+    a.rel = 'noopener noreferrer';
     a.textContent = item.title || `Document ${item.id}`;
     titleCell.append(a);
     const status = document.createElement('td');
-    status.textContent = item.status;
+    status.textContent = STATUS_LABELS[item.status] || item.status;
     status.className = `s-${item.status}`;
     const detail = document.createElement('td');
     detail.textContent = item.detail || '';
@@ -84,7 +151,11 @@ function render() {
   });
   $('summary').textContent =
     `${job.items.length} documents · ` +
-    Object.entries(counts).map(([k, v]) => `${v} ${k}`).join(' · ');
+    Object.entries(counts).map(([k, v]) => `${v} ${(STATUS_LABELS[k] || k).toLowerCase()}`).join(' · ');
+  const finished = job.items.filter((i) => ['done', 'no-download'].includes(i.status)).length;
+  $('progress').hidden = job.items.length === 0;
+  $('progress').max = job.items.length || 1;
+  $('progress').value = finished;
 
   const skipped = job.skippedNonDocuments || [];
   $('skipped-wrap').hidden = skipped.length === 0;
@@ -95,25 +166,32 @@ function render() {
       return li;
     })
   );
+  updateBadge();
 }
 
 function setRunning(value) {
   running = value;
-  $('start').disabled = value;
-  $('retry').disabled = value;
-  $('clear').disabled = value;
-  $('parallel').disabled = value;
-  $('delay').disabled = value;
+  for (const id of ['start', 'retry', 'clear', 'forget', 'parallel', 'delay', 'redownload']) $(id).disabled = value;
   $('pause').disabled = !value;
+  updateBadge();
 }
 
 // ---------- tab helpers ----------
+
+function isScribdUrl(url) {
+  try {
+    const u = new URL(url);
+    return u.protocol === 'https:' && /(^|\.)scribd\.com$/.test(u.hostname);
+  } catch {
+    return false;
+  }
+}
 
 function waitForTabComplete(tabId, timeoutMs) {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       chrome.tabs.onUpdated.removeListener(listener);
-      reject(new Error('page took too long to load'));
+      reject(new Error('Scribd was slow to load the page'));
     }, timeoutMs);
     function listener(id, info) {
       if (id === tabId && info.status === 'complete') {
@@ -137,10 +215,15 @@ async function runInTab(tabId, func, arg) {
 
 function sanitize(name, fallback) {
   const clean = (name || '')
-    .replace(/[\\/:*?"<>|\u0000-\u001f]/g, ' ')
+    // Invisible and direction-changing characters could disguise a file's real extension.
+    .replace(/\p{Cf}/gu, '')
+    .replace(/[\\/:*?"<>|\u0000-\u001f\u007f]/g, ' ')
     .replace(/\s+/g, ' ')
     .replace(/^[.\s]+|[.\s]+$/g, '')
-    .slice(0, 120);
+    .slice(0, 120)
+    .trim();
+  // Windows reserves these names whatever the extension.
+  if (/^(con|prn|aux|nul|com\d|lpt\d)$/i.test(clean)) return `${clean}_`;
   return clean || fallback;
 }
 
@@ -160,70 +243,121 @@ function waitForDownload(timeoutMs) {
   });
 }
 
-// Any download that starts while a document holds the click slot is treated
-// as that document's file, so avoid starting other downloads in this browser
-// while a run is active.
-chrome.downloads.onCreated.addListener((dl) => {
-  if (!current || current.downloadId || dl.byExtensionId === chrome.runtime.id) return;
+// File types a Scribd document can come as. Anything else is saved as .bin so
+// it can't be opened by accident as a program.
+const SAFE_EXTENSIONS = new Set(['.pdf', '.txt', '.doc', '.docx', '.ppt', '.pptx', '.epub', '.rtf', '.odt', '.odp']);
+
+function fromScribd(url) {
+  try {
+    const u = new URL(url);
+    // scribd.com and Scribd's own content hosts (e.g. scribdassets.com).
+    return u.protocol === 'https:' && /(^|\.)scribd[a-z]*\.com$/.test(u.hostname);
+  } catch {
+    return false;
+  }
+}
+
+// A download is only matched to the document holding the click slot, only if
+// it started after the click, and only if Chrome reports it as coming from a
+// Scribd page or a Scribd host. Downloads from other sites are left alone.
+function claimDownload(dl) {
+  if (!current || current.downloadId || dl.byExtensionId === chrome.runtime.id) return false;
+  if (dl.startTime && Date.parse(dl.startTime) < current.clickedAt - 1000) return false;
+  if (!fromScribd(dl.referrer) && !fromScribd(dl.finalUrl) && !fromScribd(dl.url)) {
+    try {
+      current.rejectedHost = new URL(dl.finalUrl || dl.url).hostname;
+    } catch {
+      current.rejectedHost = 'an unknown address';
+    }
+    return false;
+  }
   current.downloadId = dl.id;
+  current.item.downloadId = dl.id;
   downloadToItem.set(dl.id, current.item.id);
   current.resolve?.(dl.id);
+  return true;
+}
+
+chrome.downloads.onCreated.addListener((dl) => {
+  claimDownload(dl);
 });
 
 chrome.downloads.onDeterminingFilename.addListener((dl, suggest) => {
-  let itemId = downloadToItem.get(dl.id);
   // In case this event arrives before onCreated for the same download.
-  if (!itemId && current && !current.downloadId && dl.byExtensionId !== chrome.runtime.id) {
-    current.downloadId = dl.id;
-    downloadToItem.set(dl.id, current.item.id);
-    current.resolve?.(dl.id);
-    itemId = current.item.id;
-  }
+  if (!downloadToItem.has(dl.id)) claimDownload(dl);
+  const itemId = downloadToItem.get(dl.id);
   const item = itemId && job?.items.find((i) => i.id === itemId);
   if (!item) {
     suggest();
     return;
   }
-  const ext = (dl.filename.match(/\.[a-z0-9]{2,5}$/i) || ['.pdf'])[0].toLowerCase();
+  const found = (dl.filename.match(/\.[a-z0-9]{2,5}$/i) || ['.pdf'])[0].toLowerCase();
+  const ext = SAFE_EXTENSIONS.has(found) ? found : '.bin';
   const folder = sanitize(job.listTitle, 'Scribd list');
   const file = sanitize(item.title, `scribd-${item.id}`);
   suggest({ filename: `ListDL/${folder}/${file}${ext}`, conflictAction: 'uniquify' });
 });
 
+async function finishDownload(item, dl) {
+  if (dl.state === 'complete') {
+    item.status = 'done';
+    item.detail = dl.filename || 'saved';
+    await markDoneId(item.id);
+  } else if (dl.state === 'interrupted') {
+    item.status = 'failed';
+    item.detail = dl.error === 'NETWORK_FAILED' ? 'Connection dropped while saving' : `Download interrupted (${dl.error || 'unknown reason'})`;
+  } else {
+    return false;
+  }
+  downloadToItem.delete(dl.id);
+  return true;
+}
+
 chrome.downloads.onChanged.addListener(async (delta) => {
   const itemId = downloadToItem.get(delta.id);
   const item = itemId && job?.items.find((i) => i.id === itemId);
   if (!item || !delta.state) return;
-  if (delta.state.current === 'complete') {
-    const [dl] = await chrome.downloads.search({ id: delta.id });
-    item.status = 'done';
-    item.detail = dl?.filename || 'saved';
-    await markDoneId(item.id);
-  } else if (delta.state.current === 'interrupted') {
-    const [dl] = await chrome.downloads.search({ id: delta.id });
-    item.status = 'failed';
-    item.detail = `download interrupted (${dl?.error || 'unknown reason'})`;
-  } else {
-    return;
+  const [dl] = await chrome.downloads.search({ id: delta.id });
+  if (dl && (await finishDownload(item, dl))) {
+    await saveJob();
+    render();
   }
-  downloadToItem.delete(delta.id);
-  await saveJob();
-  render();
 });
 
 // ---------- queue ----------
 
-// Runs fn while holding the click slot (see `current` above).
-function withClickSlot(fn) {
-  const result = clickLock.then(fn);
+// Runs fn while holding the click slot (see `current` above). The gap setting
+// applies here, across all parallel pages, with a little random variation.
+function withClickSlot(gapMs, fn) {
+  const result = clickLock.then(async () => {
+    const wait = lastClickAt + gapMs + Math.random() * 2000 - Date.now();
+    if (wait > 0) await sleep(wait);
+    if (!running) return 'stopped';
+    lastClickAt = Date.now();
+    return fn();
+  });
   clickLock = result.catch(() => {});
   return result;
 }
 
-async function processItem(item) {
+function pauseRun(reason) {
+  if (!running) return;
+  running = false;
+  pauseReason = reason;
+  $('pause').disabled = true;
+}
+
+async function processItem(item, gapMs) {
   item.status = 'working';
   item.detail = 'opening page';
+  item.attempts = (item.attempts || 0) + 1;
   render();
+
+  if (!isScribdUrl(item.url)) {
+    item.status = 'failed';
+    item.detail = 'not a scribd.com link';
+    return;
+  }
 
   const tab = await chrome.tabs.create({ url: item.url, active: false });
   try {
@@ -231,19 +365,29 @@ async function processItem(item) {
     await waitForTabComplete(tab.id, PAGE_LOAD_TIMEOUT_MS);
     const found = await runInTab(tab.id, clickDownload, { phase: 'primary', timeoutMs: 20000, dryRun: true });
     if (!found?.clicked) {
-      item.status = 'no-download';
-      item.detail = found?.reason || 'no Download button found';
+      if (found?.blocker === 'challenge') {
+        item.status = 'pending';
+        item.detail = 'paused: Scribd asked to verify you are human';
+        pauseRun('Scribd showed a “verify you’re human” check. Open scribd.com, complete it yourself, then press Start downloading. Consider fewer pages at a time and a longer gap.');
+      } else if (found?.blocker === 'signed-out') {
+        item.status = 'pending';
+        item.detail = 'paused: signed out of Scribd';
+        pauseRun('You seem to be signed out of Scribd. Sign in at scribd.com, then press Start downloading.');
+      } else {
+        item.status = 'no-download';
+        item.detail = 'Scribd offers no Download button for this document on your account';
+      }
       return;
     }
     item.detail = 'waiting for its turn to click';
     render();
 
     // Short part, one document at a time: click and wait for the file to start.
-    await withClickSlot(async () => {
-      current = { item, downloadId: null, resolve: null };
+    const outcome = await withClickSlot(gapMs, async () => {
+      current = { item, downloadId: null, resolve: null, clickedAt: Date.now() };
       try {
         const first = await runInTab(tab.id, clickDownload, { phase: 'primary', timeoutMs: 5000 });
-        if (!first?.clicked) throw new Error(first?.reason || 'Download button disappeared');
+        if (!first?.clicked) throw new Error('The Download button disappeared');
         const clicked = [first.label];
 
         let downloadId = await waitForDownload(DIRECT_WAIT_MS);
@@ -261,12 +405,21 @@ async function processItem(item) {
           }
         } else {
           item.status = 'failed';
-          item.detail = `clicked “${clicked.join(' → ')}” but no download started`;
+          item.detail = current.rejectedHost
+            ? `A download started from ${current.rejectedHost}, which isn't a Scribd address, so ListDL ignored it`
+            : `Clicked “${clicked.join(' → ')}” but no download started`;
         }
       } finally {
+        // Close the page before giving up the slot, so a late download from
+        // it can't be credited to the next document.
+        await chrome.tabs.remove(tab.id).catch(() => {});
         current = null;
       }
     });
+    if (outcome === 'stopped') {
+      item.status = 'pending';
+      item.detail = '';
+    }
   } catch (err) {
     item.status = 'failed';
     item.detail = err?.message || String(err);
@@ -278,32 +431,66 @@ async function processItem(item) {
   }
 }
 
+async function runPass(todo, settings) {
+  let next = 0;
+  let finished = 0;
+  const progress = () => setStatus(`Processed ${finished} of ${todo.length} (${settings.parallel} at a time)…`);
+  progress();
+  async function worker(n) {
+    // Stagger start-up so the first pages don't all load at the same instant.
+    await sleep(n * 1000);
+    while (running && next < todo.length) {
+      await processItem(todo[next++], settings.gap * 1000);
+      finished++;
+      progress();
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(settings.parallel, todo.length) }, (_, n) => worker(n)));
+}
+
+async function notify(message) {
+  try {
+    await chrome.notifications.create({
+      type: 'basic',
+      iconUrl: chrome.runtime.getURL('icons/icon-128.png'),
+      title: 'ListDL',
+      message,
+    });
+  } catch {
+    // A missing notification is not worth failing the run over.
+  }
+}
+
 async function run(statuses) {
   if (!job || running) return;
+  if (!(await termsAccepted()) && !(await askTerms())) return;
+  await saveSettings();
+  const settings = readSettings();
+  pauseReason = '';
   setRunning(true);
   try {
-    const delayMs = Math.max(0, Number($('delay').value) || 0) * 1000;
-    const parallel = Math.min(5, Math.max(1, Number($('parallel').value) || 3));
-    const todo = job.items.filter((i) => statuses.includes(i.status));
-    let next = 0;
-    let finished = 0;
-    const progress = () =>
-      setStatus(`Processed ${finished} of ${todo.length} (${parallel} at a time)…`);
-    progress();
-
-    // Each worker takes the next document from the shared queue until it is empty.
-    async function worker(n) {
-      // Stagger start-up so the first pages don't all load at the same instant.
-      await sleep(n * 1000);
-      while (running && next < todo.length) {
-        await processItem(todo[next++]);
-        finished++;
-        progress();
-        if (running && next < todo.length && delayMs) await sleep(delayMs);
-      }
+    await runPass(job.items.filter((i) => statuses.includes(i.status)), settings);
+    // Retry what failed, a couple of times, spaced out.
+    for (const waitMs of RETRY_WAITS_MS) {
+      const again = job.items.filter((i) => i.status === 'failed' && (i.attempts || 0) <= RETRY_WAITS_MS.length);
+      if (!running || again.length === 0) break;
+      setStatus(`${again.length} need attention — retrying in ${waitMs / 1000} s…`);
+      const until = Date.now() + waitMs;
+      while (running && Date.now() < until) await sleep(500);
+      if (running) await runPass(again, settings);
     }
-    await Promise.all(Array.from({ length: Math.min(parallel, todo.length) }, (_, n) => worker(n)));
-    setStatus(running ? 'Finished. Files still saving will update below.' : 'Paused.');
+    const saved = job.items.filter((i) => i.status === 'done' || i.status === 'saving').length;
+    const failed = job.items.filter((i) => i.status === 'failed').length;
+    if (running) {
+      const msg = `Finished: ${saved} saved${failed ? `, ${failed} need attention` : ''}.`;
+      setStatus(`${msg} Files still saving will update below.`);
+      await notify(msg);
+    } else if (pauseReason) {
+      setStatus(`Paused. ${pauseReason}`);
+      await notify(`Paused. ${pauseReason}`);
+    } else {
+      setStatus('Paused.');
+    }
   } finally {
     setRunning(false);
   }
@@ -312,38 +499,61 @@ async function run(statuses) {
 // ---------- scanning ----------
 
 async function scan(tabId) {
-  setStatus('Scanning the list — scrolling until every item has loaded. This can take a minute…');
+  let tab;
+  try {
+    tab = await chrome.tabs.get(tabId);
+  } catch {
+    tab = null;
+  }
+  // Only ever inject into a Scribd page, whatever the address bar says.
+  if (!tab || !isScribdUrl(tab.url)) {
+    setStatus('That tab is not a scribd.com page any more. Open the list again and click the ListDL button.');
+    return false;
+  }
+  setStatus('Scanning the list — scrolling until every item has loaded. Leave the list tab open…');
   try {
     const result = await runInTab(tabId, collectListItems, {});
     if (!result) throw new Error('the page returned nothing');
     const doneIds = await getDoneIds();
+    const items = result.items
+      .filter((it) => isScribdUrl(it.url))
+      .map((it) => ({
+        ...it,
+        status: doneIds.has(it.id) ? 'done' : 'pending',
+        detail: doneIds.has(it.id) ? 'downloaded in an earlier run' : '',
+      }));
     job = {
       listTitle: result.listTitle,
       pageUrl: result.pageUrl,
       skippedNonDocuments: result.skippedNonDocuments,
-      items: result.items.map((it) => ({
-        ...it,
-        status: doneIds.has(it.id) ? 'done' : 'pending',
-        detail: doneIds.has(it.id) ? 'downloaded in an earlier run' : '',
-      })),
+      items,
     };
     await saveJob();
+    const fresh = items.filter((i) => i.status === 'pending').length;
     setStatus(
-      result.items.length
-        ? `Found ${result.items.length} documents. Press “Start downloading”.`
+      items.length
+        ? `Found ${items.length} documents (${fresh} not saved yet).`
         : 'No document links were found on that page. Is it a Scribd list or Saved page?'
     );
+    render();
+    return fresh > 0;
   } catch (err) {
     setStatus(`Scan failed: ${err?.message || err}`);
+    render();
+    return false;
   }
-  render();
 }
 
 // ---------- CSV ----------
 
 function exportCsv() {
   if (!job) return;
-  const esc = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+  // Prefix cells that a spreadsheet would treat as a formula.
+  const esc = (v) => {
+    let s = String(v ?? '');
+    if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`;
+    return `"${s.replace(/"/g, '""')}"`;
+  };
   const lines = [['id', 'title', 'url', 'status', 'detail'].join(',')];
   for (const i of job.items) lines.push([i.id, i.title, i.url, i.status, i.detail].map(esc).join(','));
   const blob = new Blob([lines.join('\r\n')], { type: 'text/csv' });
@@ -357,8 +567,8 @@ function exportCsv() {
 // ---------- wiring ----------
 
 $('start').addEventListener('click', () => {
-  const statuses = ['pending'];
-  if ($('redownload').checked) statuses.push('done', 'no-download', 'failed');
+  const statuses = ['pending', 'failed'];
+  if ($('redownload').checked) statuses.push('done', 'no-download');
   run(statuses);
 });
 $('retry').addEventListener('click', () => run(['failed', 'no-download']));
@@ -368,35 +578,57 @@ $('pause').addEventListener('click', () => {
   setStatus('Pausing after the documents in progress…');
 });
 $('export').addEventListener('click', exportCsv);
+$('forget').addEventListener('click', async () => {
+  if (!confirm('Forget which documents ListDL has already downloaded? Next time, everything in a list counts as new. Files are not deleted.')) return;
+  await chrome.storage.local.remove('doneIds');
+  setStatus('Download history cleared.');
+});
 $('clear').addEventListener('click', async () => {
+  if (!confirm('Clear this list from ListDL? Files already downloaded are not deleted.')) return;
   job = null;
   await chrome.storage.local.remove('job');
   setStatus('');
   render();
 });
+for (const id of ['parallel', 'delay']) $(id).addEventListener('change', saveSettings);
 
 window.addEventListener('beforeunload', (e) => {
   if (running) e.preventDefault();
 });
 
 (async () => {
+  await loadSettings();
   await loadJob();
-  // Items left mid-flight by a closed tab go back in the queue.
   if (job) {
+    // Pick up where a closed manager tab left off.
     for (const i of job.items) {
       if (i.status === 'working') {
         i.status = 'pending';
         i.detail = 'interrupted; will retry';
       } else if (i.status === 'saving') {
-        i.status = 'failed';
-        i.detail = 'manager tab closed while saving — check your Downloads folder, then Retry if missing';
+        const [dl] = i.downloadId ? await chrome.downloads.search({ id: i.downloadId }) : [];
+        if (dl?.state === 'in_progress') {
+          downloadToItem.set(dl.id, i.id);
+        } else if (!dl || !(await finishDownload(i, dl))) {
+          i.status = 'failed';
+          i.detail = 'Manager tab closed while saving — check your Downloads folder, then retry if missing';
+        }
       }
     }
+    await saveJob();
   }
   render();
-  const scanTab = Number(new URLSearchParams(location.search).get('scanTab'));
+
+  const params = new URLSearchParams(location.search);
+  const scanTab = Number(params.get('scanTab'));
+  const autostart = params.get('autostart') === '1';
   if (scanTab) {
     history.replaceState(null, '', location.pathname); // don't rescan on reload
-    await scan(scanTab);
+    const hasWork = await scan(scanTab);
+    // Bring the manager forward once the list has been read.
+    const me = await chrome.tabs.getCurrent();
+    if (me) await chrome.tabs.update(me.id, { active: true }).catch(() => {});
+    // The user's click on "Download this list" is what starts the run.
+    if (autostart && hasWork) run(['pending']);
   }
 })();

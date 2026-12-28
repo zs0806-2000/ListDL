@@ -8,8 +8,9 @@
  */
 export async function collectListItems({ maxRounds = 300, pauseMs = 1500 } = {}) {
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-  const DOC_RE = /^https?:\/\/([a-z0-9-]+\.)?scribd\.com(?::\d+)?\/(document|doc|presentation)\/(\d+)/i;
-  const OTHER_RE = /^https?:\/\/([a-z0-9-]+\.)?scribd\.com(?::\d+)?\/(book|audiobook|podcast|article|sheet-music|magazine)\/(\d+)/i;
+  // Only https scribd.com links are collected; anything else on the page is ignored.
+  const DOC_RE = /^https:\/\/([a-z0-9-]+\.)?scribd\.com(?::\d+)?\/(document|doc|presentation)\/(\d+)/i;
+  const OTHER_RE = /^https:\/\/([a-z0-9-]+\.)?scribd\.com(?::\d+)?\/(book|audiobook|podcast|article|sheet-music|magazine)\/(\d+)/i;
   const MORE_RE = /^(load|show|see|view) more\b/i;
 
   const labelOf = (el) => (el.getAttribute('aria-label') || el.textContent || '').trim();
@@ -32,9 +33,12 @@ export async function collectListItems({ maxRounds = 300, pauseMs = 1500 } = {})
     return false;
   }
 
+  // Collected across every round, so items a long list unloads after they
+  // scroll out of view are not lost.
+  const docs = new Map();
+  const other = new Set();
+
   function snapshot() {
-    const docs = new Map();
-    const other = new Set();
     for (const a of document.querySelectorAll('a[href]')) {
       const href = a.href;
       const m = href.match(DOC_RE);
@@ -52,7 +56,7 @@ export async function collectListItems({ maxRounds = 300, pauseMs = 1500 } = {})
         other.add(href.split(/[?#]/)[0]);
       }
     }
-    return { docs, other };
+    return docs.size;
   }
 
   let lastCount = -1;
@@ -61,13 +65,13 @@ export async function collectListItems({ maxRounds = 300, pauseMs = 1500 } = {})
     scrollEverything();
     const clicked = clickLoadMore();
     await sleep(pauseMs);
-    const count = snapshot().docs.size;
+    const count = snapshot();
     if (count === lastCount && !clicked) stableRounds++;
     else stableRounds = 0;
     lastCount = count;
   }
 
-  const { docs, other } = snapshot();
+  snapshot();
   const heading = document.querySelector('h1');
   return {
     listTitle: (heading?.textContent || document.title || 'Scribd list').trim(),
@@ -83,7 +87,7 @@ export async function collectListItems({ maxRounds = 300, pauseMs = 1500 } = {})
  * phase "secondary": an option inside the dialog that opens after it
  * (a PDF choice, or a confirming Download button).
  * With dryRun (primary phase only), it waits for the button but doesn't click it.
- * Returns { clicked: boolean, label?: string, reason?: string }
+ * Returns { clicked: boolean, label?: string, reason?: string, blocker?: 'challenge' | 'signed-out' | null }
  * (with dryRun, clicked means the button was found).
  */
 export async function clickDownload({ phase = 'primary', timeoutMs = 20000, dryRun = false } = {}) {
@@ -121,6 +125,25 @@ export async function clickDownload({ phase = 'primary', timeoutMs = 20000, dryR
   const findConfirm = () =>
     dialogClickables().find((el) => /^download\b/i.test(labelOf(el)) && !isAppPromo(labelOf(el)));
 
+  // Why there is no Download button, when it is not simply "not offered":
+  // a "prove you're human" check or a signed-out page. The manager pauses the
+  // whole run for these instead of marking every document as not downloadable.
+  // ListDL never tries to solve a challenge.
+  function findBlocker() {
+    const challengeFrame = [...document.querySelectorAll('iframe[src]')].some((f) =>
+      /recaptcha|hcaptcha|turnstile|challenges\.cloudflare|captcha/i.test(f.src)
+    );
+    const bodyText = (document.body?.innerText || '').slice(0, 5000);
+    if (challengeFrame || /verify (that )?you('| a)re (a )?human|are you a robot|unusual traffic/i.test(bodyText)) {
+      return 'challenge';
+    }
+    if (/\/(login|signin|sign_in|log_in)\b/i.test(location.pathname)) return 'signed-out';
+    const signIn = [...document.querySelectorAll('button, a, [role="button"]')].some(
+      (el) => visible(el) && /^(log ?in|sign ?in)$/i.test(labelOf(el))
+    );
+    return signIn ? 'signed-out' : null;
+  }
+
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (phase === 'primary') {
@@ -147,8 +170,7 @@ export async function clickDownload({ phase = 'primary', timeoutMs = 20000, dryR
     }
     await sleep(500);
   }
-  return {
-    clicked: false,
-    reason: phase === 'secondary' ? 'no PDF/confirm option found in dialog' : 'no Download button on page',
-  };
+  if (phase === 'secondary') return { clicked: false, reason: 'no PDF/confirm option found in dialog' };
+  const blocker = findBlocker();
+  return { clicked: false, blocker, reason: blocker ? `blocked: ${blocker}` : 'no Download button on page' };
 }

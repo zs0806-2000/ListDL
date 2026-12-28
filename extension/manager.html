@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>ListDL manager</title>
+  <link rel="icon" href="icons/icon-32.png">
   <link rel="stylesheet" href="manager.css">
 </head>
 <body>
@@ -11,30 +12,50 @@
     <h1 id="title">ListDL</h1>
     <p id="source"></p>
     <p id="summary"></p>
+    <progress id="progress" hidden></progress>
   </header>
 
-  <section class="controls">
-    <button id="start">Start downloading</button>
-    <button id="pause" disabled>Pause</button>
-    <button id="retry">Retry failed</button>
-    <button id="export">Export report (CSV)</button>
-    <button id="clear">Clear list</button>
-    <label>Documents at a time
-      <input id="parallel" type="number" min="1" max="5" value="3">
-    </label>
-    <label>Pause after each document
-      <input id="delay" type="number" min="0" max="120" value="2"> s
-    </label>
-    <label><input id="redownload" type="checkbox"> Re-download items already saved</label>
+  <section id="terms" class="terms" hidden aria-labelledby="terms-h">
+    <h2 id="terms-h">Before your first run</h2>
+    <p>Scribd's <a href="https://support.scribd.com/hc/articles/210129326" target="_blank" rel="noopener noreferrer">Global Terms of Use</a>
+      (section 9.1(a)) say you agree not to “use robots, spiders, scrapers, bots… or other automated
+      means to… download… content”. Automating downloads, even with Scribd's own Download button,
+      may breach those terms, and Scribd can close accounts that do (section 10.1).</p>
+    <ul>
+      <li>Use ListDL only on your own account, for documents Scribd lets you download.</li>
+      <li>Keep the files for your personal use. Don't share them or use them to train AI (section 7.2 and 9.1(a)).</li>
+      <li>ListDL is not affiliated with, endorsed by, or sponsored by Scribd, Inc.</li>
+    </ul>
+    <button id="terms-accept" type="button" class="primary">I understand — continue</button>
   </section>
 
-  <p id="status" role="status"></p>
-  <p class="note">Keep this tab open while it runs. Files are saved to
+  <section class="controls">
+    <button id="start" class="primary">Start downloading</button>
+    <button id="pause" disabled>Pause</button>
+    <button id="retry">Retry failed and not downloadable</button>
+    <button id="export">Export report (CSV)</button>
+    <details class="advanced">
+      <summary>Speed and other settings</summary>
+      <label>Pages loading at once
+        <input id="parallel" type="number" min="1" max="5" value="2">
+      </label>
+      <label>Minimum gap between downloads
+        <input id="delay" type="number" min="2" max="120" value="3"> s
+      </label>
+      <label><input id="redownload" type="checkbox"> Re-download items already saved</label>
+      <button id="clear">Clear list</button>
+      <button id="forget">Forget download history</button>
+    </details>
+  </section>
+
+  <p id="status" role="status" aria-live="polite"></p>
+  <p class="note">Keep this tab open while it runs (you can use other tabs). Files are saved to
     <code>Downloads/ListDL/&lt;list name&gt;/</code>. Only documents that Scribd offers a
-    Download button for are downloaded; the rest are marked “no download”.</p>
+    Download button for are downloaded; the rest are marked “Not downloadable”.</p>
 
   <table>
-    <thead><tr><th>#</th><th>Title</th><th>Status</th><th>Details</th></tr></thead>
+    <caption class="visually-hidden">Documents in this list</caption>
+    <thead><tr><th scope="col">#</th><th scope="col">Title</th><th scope="col">Status</th><th scope="col">Details</th></tr></thead>
     <tbody id="rows"></tbody>
   </table>
 
