@@ -59,6 +59,12 @@ function docPage(id) {
 function handler(req, res) {
   const url = new URL(req.url, 'http://x');
   let m;
+  // GitHub-style file list for the file-check test (see test/e2e.js).
+  if (url.pathname === '/tree.json' && process.env.TREE_FILE) {
+    res.writeHead(200, { 'content-type': 'application/json', 'access-control-allow-origin': '*' });
+    res.end(fs.readFileSync(process.env.TREE_FILE));
+    return;
+  }
   if (url.pathname === '/list') {
     res.writeHead(200, { 'content-type': 'text/html' }).end(listPage());
   } else if ((m = url.pathname.match(/^\/document\/(\d+)/))) {

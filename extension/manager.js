@@ -1,4 +1,5 @@
 import { collectListItems, clickDownload } from './page-scripts.js';
+import { showIntegrityBadge } from './verify.js';
 
 // This page is a normal extension tab, so it stays alive for as long as it is
 // open. The queue runs here rather than in a service worker, which Chrome may
@@ -108,6 +109,11 @@ function setStatus(text) {
 
 async function updateBadge() {
   if (!chrome.action) return;
+  // Outside a run, the badge shows the file-check warning, if any.
+  if (!running) {
+    await showIntegrityBadge().catch(() => {});
+    return;
+  }
   const left = job && running ? job.items.filter((i) => ['pending', 'working', 'failed'].includes(i.status)).length : 0;
   await chrome.action.setBadgeBackgroundColor({ color: '#2563eb' }).catch(() => {});
   await chrome.action.setBadgeText({ text: left ? String(left) : '' }).catch(() => {});

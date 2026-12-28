@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ListDL file check</title>
+  <link rel="icon" href="icons/icon-32.png">
+  <link rel="stylesheet" href="manager.css">
+  <style>
+    .result { border-radius: 8px; padding: 14px 18px; margin: 14px 0; max-width: 760px; border: 2px solid; }
+    .result h2 { margin: 0 0 6px; font-size: 18px; }
+    .match { border-color: var(--ok); }
+    .different { border-color: var(--bad); background: color-mix(in srgb, var(--bad) 8%, transparent); }
+    .error, .none { border-color: var(--warn); }
+    .settings label { display: block; margin: 8px 0; }
+    .settings input[type=text] { width: 16em; }
+    ul.files { font-family: ui-monospace, monospace; }
+  </style>
+</head>
+<body>
+  <h1>ListDL file check</h1>
+  <p class="note">Compares the files Chrome is running with the published ListDL code on GitHub.</p>
+
+  <section id="result" class="result none" role="status" aria-live="polite">
+    <h2 id="headline">Not checked yet</h2>
+    <p id="explain"></p>
+    <div id="lists"></div>
+  </section>
+
+  <p><button id="check" class="primary" type="button">Check now</button></p>
+
+  <section class="settings" aria-labelledby="settings-h">
+    <h2 id="settings-h">Settings</h2>
+    <label><input id="onLaunch" type="checkbox"> Check every time Chrome starts and when ListDL is reloaded</label>
+    <label>GitHub repository <input id="repo" type="text" spellcheck="false"></label>
+    <label>Branch, tag or commit <input id="ref" type="text" spellcheck="false"></label>
+    <p class="note">Each check makes one request to api.github.com, which sees your IP address. No other data is sent.</p>
+  </section>
+
+  <section>
+    <h2>What this check can and can't do</h2>
+    <ul>
+      <li>It shows whether any file in your ListDL folder differs from GitHub, or is missing.</li>
+      <li>A difference means the files were changed on your computer, <em>or</em> GitHub has a newer
+        version than the one you installed. If you didn't update recently, treat it as a warning.</li>
+      <li>It detects changes; it can't block them. Someone able to edit the folder could also edit this
+        check. Keep the folder write-protected (see the README).</li>
+      <li>Extra files that aren't on GitHub are not detected, but they can't run unless a listed file changes to load them.</li>
+    </ul>
+  </section>
+
+  <script src="verify-page.js" type="module"></script>
+</body>
+</html>

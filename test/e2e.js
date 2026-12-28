@@ -11,6 +11,26 @@ const ROOT = path.resolve(__dirname, '..');
 const CHROME = process.env.CHROME || '/opt/pw-browsers/chromium/chrome-linux64/chrome';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// git's blob hash, as GitHub's file list reports it.
+function gitBlobSha(bytes) {
+  return require('crypto').createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
+}
+
+// A GitHub-style file list ("tree") for the extension as it is in the repository.
+function writeTree(file) {
+  const tree = [];
+  const walk = (dir, rel) => {
+    for (const name of fs.readdirSync(dir)) {
+      const full = path.join(dir, name);
+      const r = rel ? `${rel}/${name}` : name;
+      if (fs.statSync(full).isDirectory()) walk(full, r);
+      else tree.push({ path: `extension/${r}`, type: 'blob', sha: gitBlobSha(fs.readFileSync(full)) });
+    }
+  };
+  walk(path.join(ROOT, 'extension'), '');
+  fs.writeFileSync(file, JSON.stringify({ tree, truncated: false }));
+}
+
 function prepareExtension() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'listdl-ext-'));
   fs.cpSync(path.join(ROOT, 'extension'), dir, { recursive: true });
@@ -22,8 +42,9 @@ function prepareExtension() {
   const tls = fs.mkdtempSync(path.join(os.tmpdir(), 'listdl-tls-'));
   execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', `${tls}/key.pem`,
     '-out', `${tls}/cert.pem`, '-days', '2', '-subj', '/CN=www.scribd.com'], { stdio: 'ignore' });
+  writeTree(`${tls}/tree.json`);
   const server = spawn(process.execPath, [path.join(__dirname, 'mock-server.js')], {
-    env: { ...process.env, PORT, PAGE_DELAY_MS: 2000, TLS_KEY: `${tls}/key.pem`, TLS_CERT: `${tls}/cert.pem` },
+    env: { ...process.env, PORT, PAGE_DELAY_MS: 2000, TLS_KEY: `${tls}/key.pem`, TLS_CERT: `${tls}/cert.pem`, TREE_FILE: `${tls}/tree.json` },
   });
   await sleep(500);
   const ext = prepareExtension();
@@ -162,6 +183,33 @@ function prepareExtension() {
       return host ? true : false;
     }).then(() => true, () => false);
     check(label, 'in-page button shown again on the list page');
+
+    // File check: compare the installed copy with a GitHub-style file list.
+    const verify = (treeUrl) => mgr.evaluate(async (u) => {
+      const { verifyInstall } = await import('./verify.js');
+      return verifyInstall({ treeUrl: u });
+    }, treeUrl);
+    const treeUrl = `https://www.scribd.com:${PORT}/tree.json`;
+    let v = await verify(treeUrl);
+    check(v.status === 'match' && v.checked > 10, `file check: unchanged copy matches (${v.status}, ${v.checked} files${v.error ? `, ${v.error}` : ''})`);
+    // Windows-style line endings alone must not raise an alarm.
+    const css = path.join(ext, 'manager.css');
+    fs.writeFileSync(css, fs.readFileSync(css, 'utf8').replace(/\n/g, '\r\n'));
+    v = await verify(treeUrl);
+    check(v.status === 'match', `file check: CRLF line endings still match (${v.status})`);
+    // An edited file and a deleted file are reported, with a red "!" badge.
+    fs.appendFileSync(path.join(ext, 'content.js'), '\n// tampered\n');
+    fs.rmSync(path.join(ext, 'popup.html'));
+    v = await verify(treeUrl);
+    const badge = await mgr.evaluate(() => chrome.action.getBadgeText({}));
+    check(v.status === 'different' && v.changed.join() === 'content.js' && v.missing.join() === 'popup.html',
+      `file check: reports changed ${JSON.stringify(v.changed)} and missing ${JSON.stringify(v.missing)}`);
+    check(badge === '!', `toolbar badge shows "!" (got "${badge}")`);
+    const page = await ctx.newPage();
+    await page.goto(`chrome-extension://${extId}/verify.html`);
+    const headline = await page.textContent('#headline');
+    check(/differ/.test(headline), `details page says "${headline}"`);
+    await page.screenshot({ path: process.env.VERIFY_SHOT || path.join(os.tmpdir(), 'listdl-verify.png') });
   } finally {
     await browser?.close().catch(() => {});
     chrome.kill();

@@ -130,8 +130,13 @@ files are still under their owners' copyright.
 
 ## Privacy
 
-ListDL has no server. It sends nothing anywhere. It stores the scanned list and download
-status in Chrome's local extension storage, on your computer only.
+ListDL has no server and no tracking. It stores the scanned list and download status in
+Chrome's local extension storage, on your computer only.
+
+The only thing it sends is the [file check](#file-check): one request to `api.github.com`
+each time Chrome starts (and when you click **Check now**), asking for the list of files
+in the ListDL repository. GitHub sees your IP address; nothing about you or your Scribd use
+is sent. Turn it off on the file check page.
 
 Permissions it uses:
 
@@ -153,9 +158,7 @@ Chrome runs whatever code is in that folder.
 
 1. **Check the code is the published version.** With a git clone, run `git status` (it
    should list no changes) and `git log -1`, and compare the commit with the one on GitHub.
-2. **Keep the folder private.** Store it in your own user folder. On macOS or Linux, run
-   `chmod -R go-w` on the folder. On Windows, make sure other users don't have write access
-   (folder **Properties → Security**).
+2. **Lock the folder** so only an administrator can change it (steps below).
 3. **Review updates before loading them.** After `git pull`, read what changed, then click
    the reload icon on ListDL's card in `chrome://extensions`. Check the card still lists only
    the permissions above.
@@ -165,6 +168,55 @@ Chrome runs whatever code is in that folder.
 Since Chrome 133, turning Developer mode off disables unpacked extensions, so ListDL needs
 Developer mode on while you use it
 ([Chromium extensions announcement](https://groups.google.com/a/chromium.org/g/chromium-extensions/c/cTdMVtxxooY)).
+
+### Lock the folder
+
+Chrome only needs to read the files. Making the folder admin-only means nothing running under
+your normal account can change them without your administrator password.
+
+**Windows** (open Command Prompt with **Run as administrator**):
+
+1. Move the ListDL folder to `C:\ListDL`.
+2. Make the Administrators group its owner: `takeown /f C:\ListDL /r /a`
+3. Give everyone else read-only access:
+   `icacls C:\ListDL /inheritance:r /grant:r Administrators:(OI)(CI)F SYSTEM:(OI)(CI)F Users:(OI)(CI)RX /T`
+4. In `chrome://extensions`, remove ListDL, then **Load unpacked** on `C:\ListDL\extension`.
+
+**macOS** (in Terminal):
+
+1. Move the folder: `sudo mv ~/ListDL /Library/ListDL`
+2. Make the system account its owner: `sudo chown -R root:wheel /Library/ListDL`
+3. Make it read-only for everyone else: `sudo chmod -R u=rwX,go=rX /Library/ListDL`
+4. In `chrome://extensions`, remove ListDL, then **Load unpacked** on `/Library/ListDL/extension`.
+
+Updating now needs your admin password, for example `sudo git -C /Library/ListDL pull` on
+macOS. Removing and loading ListDL again gives it a fresh storage area, so your download
+history starts empty.
+
+This doesn't stop malware that already has administrator rights.
+
+### File check
+
+ListDL compares its own files with the published code on GitHub:
+
+- **When:** each time Chrome starts, each time ListDL is loaded or reloaded, and when you click
+  **Check now** (toolbar icon → *Check ListDL's files against GitHub*).
+- **If anything differs:** the toolbar icon shows a red **!**, a notification appears, and the
+  check page lists each changed or missing file.
+- **Compared with:** the `main` branch of `zs0806-2000/ListDL`. Change the repository or branch
+  on the check page, for example to the exact commit you reviewed.
+- **Line endings:** files checked out with Windows line endings still count as matching.
+
+What a warning means: either the files were changed on your computer, or GitHub has a newer
+version than yours. If you didn't just update, don't run ListDL until you know which.
+
+Limits:
+
+- It **detects** changes; it can't **block** them. Code that was tampered with could have
+  this check removed too, so a clean result is only as trustworthy as the folder lock above.
+- Extra files that aren't on GitHub aren't reported. They can't run unless a listed file was
+  changed to load them, which would be reported.
+- It needs an internet connection; offline, the check page says it couldn't check.
 
 The in-page button is visible to Scribd's own page scripts, so Scribd can tell that ListDL
 is installed. Click **×** to hide it on a page, or use the toolbar icon instead.

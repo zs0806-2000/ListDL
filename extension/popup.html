@@ -10,14 +10,19 @@
     button { width: 100%; padding: 8px; margin-bottom: 6px; font: inherit; cursor: pointer; }
     .primary { background: #2563eb; color: #fff; border: 0; border-radius: 6px; }
     #msg { color: #a00; min-height: 1em; }
+    .warn { background: #fde8e8; color: #8a1c1c; border: 1px solid #b42318; border-radius: 6px; padding: 6px 8px; }
+    .warn a { color: inherit; font-weight: 600; }
+    .small { font-size: 12px; }
   </style>
 </head>
 <body>
   <h1>ListDL</h1>
+  <p id="integrity" class="warn" hidden>⚠ Installed files differ from GitHub. <a href="#" id="integrity-link">See details</a></p>
   <p>Open a Scribd list (or your Saved page), then:</p>
   <button id="scan" class="primary">Download this list</button>
   <button id="open">Open download manager</button>
   <p id="msg"></p>
+  <p class="small"><a href="#" id="verify">Check ListDL's files against GitHub</a></p>
   <script src="popup.js" type="module"></script>
 </body>
 </html>
